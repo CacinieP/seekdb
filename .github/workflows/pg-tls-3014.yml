@@ -1,0 +1,35 @@
+name: SeekDB PostgreSQL TLS verification (3014)
+
+on:
+  push:
+    branches: [qa/pg-tls-3014-b65d588b]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-tls:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the exact PR source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: b65d588b711787a58dd694b33f425dcf45c48d90
+          persist-credentials: false
+      - name: Check source and install test dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = b65d588b711787a58dd694b33f425dcf45c48d90
+          openssl version
+          python3 -m venv "$RUNNER_TEMP/tls-venv"
+          "$RUNNER_TEMP/tls-venv/bin/python" -m pip install -r tests/recovery/requirements.txt
+      - name: Build the release server and check architecture
+        run: |
+          ./build.py init
+          ./build.py build --release
+      - name: Exercise PostgreSQL TLS and plaintext slow readers
+        run: |
+          timeout 180s "$RUNNER_TEMP/tls-venv/bin/python" -u tests/recovery/postgres_tls.py target/release/seekdb
+          echo "PostgreSQL TLS regression suite passed."
