@@ -1,0 +1,80 @@
+name: SeekDB PostgreSQL TLS comparative test (3014)
+
+on:
+  push:
+    branches: [qa/pg-tls-3014-ab]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-tls:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the isolated test change
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Check source and install test dependencies
+        run: |
+          git rev-parse HEAD
+          base=b65d588b711787a58dd694b33f425dcf45c48d90
+          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/' ':(exclude)tests/recovery/postgres_tls.py'
+          test "$(git hash-object tests/recovery/postgres_tls.py)" = 96f7c08905c8cd1265afbac3d85b8ab8333e5f38
+          git show "$base:tests/recovery/postgres_tls.py" > "$RUNNER_TEMP/original.py"
+          openssl version
+          python3 -m venv "$RUNNER_TEMP/tls-venv"
+          "$RUNNER_TEMP/tls-venv/bin/python" -m pip install -r tests/recovery/requirements.txt
+      - name: Build the release server and check architecture
+        id: build
+        run: |
+          ./build.py init
+          ./build.py build --release
+      - name: Compare original and candidate on the same server binary
+        timeout-minutes: 4
+        run: |
+          "$RUNNER_TEMP/tls-venv/bin/python" -u - <<'PY'
+          import os, runpy, tempfile, time
+          from pathlib import Path
+          binary = Path("target/release/seekdb").resolve()
+          failures = []
+          for label, script in (("original", Path(os.environ["RUNNER_TEMP"]) / "original.py"),
+                                ("candidate", Path("tests/recovery/postgres_tls.py"))):
+              test = runpy.run_path(str(script))
+              for tls in (True, False):
+                  with tempfile.TemporaryDirectory() as tmp:
+                      folder = Path(tmp)
+                      args = []
+                      if tls:
+                          test["generate_certificates"](folder)
+                          args = ["--ssl=on", "--ssl-required=on", f"--ssl-cert-file={folder}/server.crt",
+                                  f"--ssl-key-file={folder}/server.key"]
+                      data = folder / "data"
+                      data.mkdir()
+                      proc, port, log = test["start_server"](binary, data, args)
+                      start = time.monotonic()
+                      status = "unexpected exception"
+                      try:
+                          test["check_slow_reader"](port, folder if tls else None)
+                          status = "PASS"
+                      except AssertionError as exc:
+                          status = f"FAIL {exc}"
+                          if label == "candidate" or str(exc) != "large result did not resume after socket backpressure":
+                              failures.append((label, tls, status))
+                      finally:
+                          print(f"{label} TLS={tls} elapsed={time.monotonic() - start:.2f}s {status}")
+                          proc.terminate()
+                          proc.wait(timeout=10)
+                          log.close()
+          assert not failures, failures
+          PY
+      - name: Repeat the complete candidate suite three times
+        if: success() || (failure() && steps.build.outcome == 'success')
+        run: |
+          for round in 1 2 3; do
+            echo "Full candidate run $round"
+            timeout 180s "$RUNNER_TEMP/tls-venv/bin/python" -u tests/recovery/postgres_tls.py target/release/seekdb
+          done
