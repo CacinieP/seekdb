@@ -167,6 +167,17 @@ def wire_proxy(target_port: int):
     return listener.getsockname()[1], captured, lambda: (stop.set(), listener.close())
 
 
+def expect_disconnect(sock: socket.socket) -> None:
+    # Dropping a connection with unread input can produce a reset on
+    # Windows instead of EOF. Neither a timeout nor a reply is acceptable.
+    sock.settimeout(2.0)
+    try:
+        reply = sock.recv(1024)
+    except ConnectionResetError:
+        return
+    assert reply == b"", reply
+
+
 def check_slow_reader(port: int, certs: Path | None) -> None:
     """Force synchronous output to block, resume before the server's 30s deadline."""
     connect_options = {"sslmode": "disable"} if certs is None else {
@@ -346,13 +357,11 @@ def main(binary: Path) -> None:
 
             with socket.create_connection(("127.0.0.1", port)) as sock:
                 sock.sendall(struct.pack("!II", 8, 80877103) + b"INJECTED")
-                sock.settimeout(2.0)
-                assert sock.recv(1024) == b""
+                expect_disconnect(sock)
 
             with socket.create_connection(("127.0.0.1", port)) as sock:
                 sock.sendall(struct.pack("!IIII", 16, 80877102, 99999, 12345))
-                sock.settimeout(2.0)
-                assert sock.recv(1024) == b""
+                expect_disconnect(sock)
 
             ctx_ok = ssl.create_default_context(cafile=str(certs / "ca.crt"))
             ctx_ok.set_alpn_protocols(["postgresql"])
