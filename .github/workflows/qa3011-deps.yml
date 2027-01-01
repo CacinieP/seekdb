@@ -16,11 +16,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Confirm reviewed tree excluding fork probes
+          path: qa
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 274abd59b8ba4b58014e0568c3313745f347c880
+          persist-credentials: false
+          path: source
+      - name: Verify PR and copy the PostgreSQL reference script
         run: |
-          mv qa3011-pg.sql "$RUNNER_TEMP/"
-          git rm --cached qa3011-pg.sql .github/workflows/qa3011-deps.yml
-          test "$(git write-tree)" = 2592c433b2de965228b748e5dc136baf9553a987
+          test "$(git -C source rev-parse HEAD^{tree})" = 2592c433b2de965228b748e5dc136baf9553a987
+          cp qa/qa3011-pg.sql "$RUNNER_TEMP/"
       - name: PostgreSQL 16 reference in a disposable container
         run: |
           set -eu
@@ -35,12 +40,17 @@ jobs:
       - name: Build the native server
         if: always()
         run: |
+          cd source
           cargo build --locked -p server
           go version
       - name: Verify pg_depend tuples, dependent DML, late binding and versioned records
         if: always()
         run: |
-          go -C tools/sqltest run -mod=readonly . --test-root ../../tests/pgtest --seekdb "$PWD/target/debug/seekdb" -j 3 ddl.sql_routines_and_procedures ddl.trigger_late_binding ddl.versioned_record_layouts
+          cd source
+          go -C tools/sqltest run -mod=readonly . --test-root ../../tests/pgtest --seekdb "$PWD/target/debug/seekdb" -j 3 ddl.sql_routines_and_procedures ddl.trigger_late_binding ddl.versioned_record_layouts ddl.domain_routine ddl.domain_routine_check ddl.generated_stored ddl.generated_virtual ddl.routine_defaults ddl.routine_validation ddl.routine_declaration
       - name: Check architecture
         if: always()
-        run: python3 build.py check-arch
+        working-directory: source
+        run: |
+          cargo run --locked --manifest-path tools/arch/Cargo.toml --target-dir target/arch -- --init
+          python3 build.py check-arch
