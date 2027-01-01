@@ -104,7 +104,9 @@ def start_server(binary: Path, work: Path, args: list[str], expect_fail: bool = 
         [str(binary), "--base-dir", str(work), "--port", "0", *args],
         env=env, stdout=log_file, stderr=subprocess.STDOUT, text=True,
     )
-    deadline = time.monotonic() + 5.0
+    # Match native_server.wait_for_log. A cold Windows debug build can
+    # take more than five seconds to initialize a new data directory.
+    deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         rc = proc.poll()
         log_file.flush()

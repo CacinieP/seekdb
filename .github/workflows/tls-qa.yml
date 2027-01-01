@@ -1,0 +1,52 @@
+name: SeekDB native TLS startup and slow reader (3014)
+on:
+  push:
+    branches: [qa/ob-3014-tls-0102]
+permissions:
+  contents: read
+jobs:
+  tls:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PGCONNECT_TIMEOUT: '8'
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compile the PR server and instrument the startup deadline
+        run: |
+          python -m pip install -r tests/recovery/requirements.txt
+          openssl version
+          git rev-parse HEAD:rust
+          sha256sum tests/recovery/postgres_tls.py
+          cargo build --locked -p server
+      - name: Verify TLS, connection reuse and slow readers
+        run: |
+          python -u - <<'PY'
+          import os, sys, time
+          from pathlib import Path
+          sys.path.insert(0,"tests/recovery")
+          import postgres_tls as tls
+          start = tls.start_server
+          def timed(binary,work,args,expect_fail=False):
+              t = time.monotonic()
+              try:
+                  return start(binary,work,args,expect_fail)
+              finally:
+                  print(work.name, "expect_failure", expect_fail, "start elapsed", round(time.monotonic()-t,3),flush=True)
+          tls.start_server=timed
+          tls.main(Path("target/debug/seekdb.exe" if os.name=="nt" else "target/debug/seekdb").resolve())
+          print("All positive and negative TLS cases passed.")
+          PY
