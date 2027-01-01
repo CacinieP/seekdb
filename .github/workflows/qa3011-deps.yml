@@ -1,0 +1,46 @@
+name: SQL-standard SECURITY switch and dependency checks
+on:
+  push:
+    branches: [qa/ob-3011-deps-0102]
+permissions:
+  contents: read
+jobs:
+  sql:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Confirm reviewed tree excluding fork probes
+        run: |
+          mv qa3011-pg.sql "$RUNNER_TEMP/"
+          git rm --cached qa3011-pg.sql .github/workflows/qa3011-deps.yml
+          test "$(git write-tree)" = 2592c433b2de965228b748e5dc136baf9553a987
+      - name: PostgreSQL 16 reference in a disposable container
+        run: |
+          set -eu
+          cid=$(docker run --rm -d --network none -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16)
+          trap 'docker stop "$cid" >/dev/null' EXIT
+          for _ in {1..60}; do
+            if docker exec "$cid" pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker exec "$cid" psql -X -U postgres -c 'SELECT version()'
+          docker exec -i "$cid" psql -X -U postgres -v ON_ERROR_STOP=1 -f - < "$RUNNER_TEMP/qa3011-pg.sql"
+      - name: Build the native server
+        if: always()
+        run: |
+          cargo build --locked -p server
+          go version
+      - name: Verify pg_depend tuples, dependent DML, late binding and versioned records
+        if: always()
+        run: |
+          go -C tools/sqltest run -mod=readonly . --test-root ../../tests/pgtest --seekdb "$PWD/target/debug/seekdb" -j 3 ddl.sql_routines_and_procedures ddl.trigger_late_binding ddl.versioned_record_layouts
+      - name: Check architecture
+        if: always()
+        run: python3 build.py check-arch
