@@ -144,10 +144,9 @@ def main(binary: Path) -> None:
                         else:
                             with socket.fromfd(target.pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as sock:
                                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                        rows = 512 if observe_exit else 128
                         target.pgconn.send_query(
-                            b"COPY (SELECT repeat('x', 65536) FROM generate_series(1,512)) TO STDOUT"
-                            if observe_exit else
-                            b"COPY (SELECT repeat('x', 65536) FROM generate_series(1,128)) TO STDOUT"
+                            f"COPY (SELECT repeat('x', 65536) FROM generate_series(1,{rows})) TO STDOUT".encode()
                         )
                         assert target.pgconn.flush() == 0
                         end = time.monotonic() + 4
@@ -206,13 +205,13 @@ def main(binary: Path) -> None:
                 try:
                     started = time.monotonic()
                     assert admin.execute(
-                        "SELECT pg_terminate_backend(%s, 200)", (target.info.backend_pid,)
+                        "SELECT pg_terminate_backend(%s, 200)", (target_pid,)
                     ).fetchone() == (False,)
                     elapsed = time.monotonic() - started
                     assert 0.15 <= elapsed < 1.5, elapsed
                     assert any(code == "01000" and "did not terminate" in message
                                for code, message in wait_notices), wait_notices
-                    must_remain_blocked(target.info.backend_pid)
+                    must_remain_blocked(target_pid)
                     print(f"explicit wait timeout: {elapsed:.3f}s", flush=True)
 
                     # No client close or second signal. Drain only until the
@@ -220,23 +219,22 @@ def main(binary: Path) -> None:
                     assert bystander.execute("SELECT pg_try_advisory_lock(778)").fetchone() == (False,)
                     deadline = time.monotonic() + 15
                     pg = target.pgconn
+                    draining = True
                     while time.monotonic() < deadline:
                         if bystander.execute(
                             "SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (target_pid,)
                         ).fetchone() == (0,):
                             break
+                        if not draining:
+                            time.sleep(0.01)
+                            continue
                         try:
                             if select.select([pg.socket], [], [], 0.05)[0]:
                                 pg.consume_input()
                         except psycopg.OperationalError:
-                            # The server may close between the activity query and read.
-                            break
-                    while time.monotonic() < deadline:
-                        if bystander.execute(
-                            "SELECT count(*) FROM pg_stat_activity WHERE pid = %s", (target_pid,)
-                        ).fetchone() == (0,):
-                            break
-                        time.sleep(0.01)
+                            # EOF can precede registry removal. Still require the
+                            # independent observer to confirm that the PID vanished.
+                            draining = False
                     else:
                         raise AssertionError("backend did not exit after COPY reads resumed")
                     assert bystander.execute("SELECT pg_try_advisory_lock(778)").fetchone() == (True,)

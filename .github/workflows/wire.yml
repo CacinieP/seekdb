@@ -1,0 +1,72 @@
+name: SeekDB wire regression
+on:
+  push:
+    branches: [qa/ob-wire-0102]
+permissions:
+  contents: read
+jobs:
+  wire:
+    if: github.repository == 'CacinieP/seekdb'
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {test: standalone-termination, os: ubuntu-24.04}
+          - {test: joint, os: ubuntu-24.04}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST: ${{ matrix.test }}
+      TLS: a222a50e291e7a2f440abf6e0118ea1bc523aa4b
+      TERM_HEAD: 71cc7a6b93adc0dca139e1de7cd45363260adc60
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PGCONNECT_TIMEOUT: '8'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Prepare verified source trees
+        run: |
+          cp qa/terminate_backend.py "$RUNNER_TEMP/probe.py"
+          cp qa/joint.py "$RUNNER_TEMP/joint.py"
+          if [[ "$TEST" != "standalone-termination" ]]; then
+            git fetch --no-tags --depth=6 https://github.com/CacinieP/seekdb.git "$TLS"
+          fi
+          if [[ "$TEST" == "joint" ]]; then
+            tree=$(git merge-tree --write-tree "$TERM_HEAD" "$TLS")
+            test "$tree" = "23231e9dfa59fddb5a9de144335092ffd4586187"
+            git read-tree --reset -u "$tree"
+            test "$(git write-tree)" = "$tree"
+          elif [[ "$TEST" == "standalone-tls" ]]; then
+            git checkout --detach "$TLS"
+          else
+            git checkout --detach "$TERM_HEAD"
+          fi
+          git write-tree
+          if [[ "$TEST" != "standalone-tls" ]]; then
+            cp "$RUNNER_TEMP/probe.py" tests/recovery/terminate_backend.py
+            git diff --stat
+            sha256sum tests/recovery/terminate_backend.py
+          fi
+      - name: Install dependencies and build
+        run: |
+          python -m pip install -r tests/recovery/requirements.txt
+          openssl version
+          cargo build --locked -p server
+      - name: TLS handshake, slow reader and connection reuse
+        if: matrix.test != 'standalone-termination'
+        run: |
+          binary=target/debug/seekdb
+          if [[ "$RUNNER_OS" == "Windows" ]]; then binary="$binary.exe"; fi
+          python -u tests/recovery/postgres_tls.py "$binary"
+      - name: Plain TCP termination, busy COPY drain, rollback and lock release
+        if: always() && matrix.test != 'standalone-tls'
+        run: timeout 180 python -u tests/recovery/terminate_backend.py target/debug/seekdb
+      - name: Joint TLS termination and direct psql
+        if: always() && matrix.test == 'joint'
+        run: timeout 350 python -u "$RUNNER_TEMP/joint.py" target/debug/seekdb
