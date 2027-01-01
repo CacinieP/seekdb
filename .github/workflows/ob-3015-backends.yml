@@ -1,0 +1,35 @@
+name: SeekDB backend termination verification (3015)
+
+on:
+  push:
+    branches: [qa/pg-terminate-3015-1c757a5f]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-terminate:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the exact PR source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 1c757a5ff17244e954e1931b27daaf94f7a3fc4a
+          persist-credentials: false
+      - name: Check source and install test dependencies
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = 1c757a5ff17244e954e1931b27daaf94f7a3fc4a
+          openssl version
+          python3 -m venv "$RUNNER_TEMP/tls-venv"
+          "$RUNNER_TEMP/tls-venv/bin/python" -m pip install -r tests/recovery/requirements.txt
+      - name: Build the release server 
+        run: |
+          ./build.py init
+          ./build.py build --release
+      - name: Exercise backend termination under COPY backpressure
+        run: |
+          timeout 300s "$RUNNER_TEMP/tls-venv/bin/python" -u tests/recovery/terminate_backend.py target/release/seekdb
+          echo "backend termination regression suite passed."
