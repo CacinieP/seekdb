@@ -24,10 +24,13 @@ jobs:
           test "$(git rev-parse HEAD)" = 43299a9010f02f8ad965a0a87164046b50fb5f24
           test "$(git rev-parse HEAD~2)" = 0db6b6674114b7b5d14cc0fd5d67414d6d479607
           git worktree add --detach "$RUNNER_TEMP/old" 0db6b6674114b7b5d14cc0fd5d67414d6d479607
-          export CARGO_TARGET_DIR="$PWD/target"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
           (cd "$RUNNER_TEMP/old" && cargo build --locked -p server)
-          cp target/debug/seekdb "$RUNNER_TEMP/prior"
+          cp "$CARGO_TARGET_DIR/debug/seekdb" "$RUNNER_TEMP/prior"
+          export CARGO_TARGET_DIR="$PWD/target"
           cargo build --locked -p server
+          sha256sum "$RUNNER_TEMP/prior" target/debug/seekdb
+          if cmp -s "$RUNNER_TEMP/prior" target/debug/seekdb; then exit 1; fi
           python3 -m pip install -r tests/recovery/requirements.txt
       - name: Open old data then check fixed snapshots and crash recovery
         run: |
