@@ -1,0 +1,95 @@
+name: Leaf primary reindex Linux verification
+on:
+  push:
+    branches: [qa/ob-3013-linux-43299a90]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  linux:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 43299a9010f02f8ad965a0a87164046b50fb5f24
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Build old and new binaries
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 43299a9010f02f8ad965a0a87164046b50fb5f24
+          test "$(git rev-parse HEAD~2)" = 0db6b6674114b7b5d14cc0fd5d67414d6d479607
+          git worktree add --detach "$RUNNER_TEMP/old" 0db6b6674114b7b5d14cc0fd5d67414d6d479607
+          export CARGO_TARGET_DIR="$PWD/target"
+          (cd "$RUNNER_TEMP/old" && cargo build --locked -p server)
+          cp target/debug/seekdb "$RUNNER_TEMP/prior"
+          cargo build --locked -p server
+          python3 -m pip install -r tests/recovery/requirements.txt
+      - name: Open old data then check fixed snapshots and crash recovery
+        run: |
+          PYTHONPATH=tests/recovery python3 - <<'PY'
+          from native_server import server, connect
+          from pathlib import Path
+          import os, signal, tempfile
+          root=Path(tempfile.mkdtemp())
+          old=Path(os.environ['RUNNER_TEMP'])/'prior'
+          new=Path('target/debug/seekdb').resolve()
+          def start(binary, stop=signal.SIGTERM):
+              return server(binary,root/'data',None,root/'server.log',stop=stop)
+          query="SELECT k,v,extra FROM p ORDER BY k"
+          with start(old) as port, connect(port,'') as c:
+              for sql in [
+                  "CREATE TABLE anchor(k int PRIMARY KEY)",
+                  "INSERT INTO anchor VALUES (1)",
+                  "CREATE TABLE p(k int PRIMARY KEY,v int) PARTITION BY RANGE(k)",
+                  "CREATE TABLE lo PARTITION OF p FOR VALUES FROM (0) TO (10)",
+                  "CREATE TABLE hi PARTITION OF p FOR VALUES FROM (10) TO (20)",
+                  "CREATE INDEX lo_v ON lo(v)",
+                  "INSERT INTO p VALUES (1,10),(2,20),(11,110)",
+                  "ALTER TABLE p ADD COLUMN extra int DEFAULT 42",
+                  "INSERT INTO p VALUES (3,30,NULL)"]:
+                  c.execute(sql)
+              rows=c.execute(query).fetchall()
+              assert rows==[(1,10,42),(2,20,42),(3,30,None),(11,110,42)],rows
+              print("base seeded",rows)
+          with start(new,signal.SIGKILL) as port, connect(port,'') as c, connect(port,'') as reader:
+              assert c.execute(query).fetchall()==rows
+              reader.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+              assert reader.execute("SELECT k FROM anchor").fetchone()==(1,)
+              c.execute("BEGIN")
+              c.execute("UPDATE lo SET v=12 WHERE k=1")
+              c.execute("REINDEX INDEX lo_pkey")
+              c.execute("COMMIT")
+              assert reader.execute(query).fetchall()==rows
+              reader.execute("ROLLBACK")
+              rows[0]=(1,12,42)
+              assert reader.execute(query).fetchall()==rows
+              print("old directory opened, pinned and fresh snapshots correct")
+          with start(new) as port, connect(port,'') as c:
+              assert c.execute(query).fetchall()==rows
+              c.execute("SET enable_seqscan=off")
+              assert c.execute("SELECT k FROM lo WHERE v=12").fetchall()==[(1,)]
+              assert c.execute("SELECT k FROM lo WHERE v=10").fetchall()==[]
+              print("SIGKILL restart, defaults, NULL, sibling and lookup correct",rows)
+          PY
+      - name: TCP regression
+        if: always()
+        run: |
+          go -C tools/sqltest run -mod=readonly . --test-root ../../tests/pgtest --seekdb "$PWD/target/debug/seekdb" -j 3 ddl.index_rebuild_order ddl.partition_reindex ddl.partition_primary_storage concurrency.reindex recovery.reindex
+  architecture:
+    if: github.repository == 'CacinieP/seekdb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 43299a9010f02f8ad965a0a87164046b50fb5f24
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD)" = 43299a9010f02f8ad965a0a87164046b50fb5f24
+          cargo run --locked --manifest-path tools/arch/Cargo.toml --target-dir target/arch -- --init
+          python3 build.py check-arch
